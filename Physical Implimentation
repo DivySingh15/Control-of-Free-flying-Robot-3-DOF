@@ -1,0 +1,204 @@
+Introduction:
+We will build a single_DOF orientation control  
+which uses Linear Quadratic regulator, implem- -ent in MATLAB to calculate the Gain matrix(K).                                                                  
+The setup uses two ESP32 microcontrollers: one 
+to get encoder data in serial monitor, calculate 
+the forces continuously  to minimize the error 
+and then the signal wirelessly to the receiver  
+ESP8266,  and another one to drive the motor  
+wirelessly over ESP-NOW. 
+The objective is to drive the encoder to the target 
+position provided in base ESP8266 script. 
+8.2: System’s Architecture                                                         
+The control system is divided into three Nodes- sensing, computation, actuation: 
+
+Initially MATLAB computes the gain matrix(K) with the provided  weighing matrices , state 
+and control matrices. Then we write it in arduino IDE.. Then the data is used to calculate the 
+PWM signals to control the motor at each time step. Next we send these signals as strings to 
+the Receiver ESp8266 using ESP_NOW which finally sends these commands to the motor 
+through a motor driver.  
+
+
+8.3: Software Implementation 
+8.3.1 MATLAB - LQR Core Logic 
+● The MATLAB script is the system’s decision making centre. It defines the system’s 
+dynamics and solves the algebraic riccati equation for static feedback gains. 
+
+State-Space Model: 
+The plant dynamics is represented in linear state space equation: 
+x’  = A.x + B.u 
+Where x is the state matrix, u is the control matrix,  A = [0 1; 0 0]  and B = [0; 6192.48]. 
+Weighing matrices(Q&R): 
+● State weighing matrix Q = diag(2, 20) - Q(1,1) penalizes  position error and Q(2,2) 
+penalizes velocity error. 
+● Control weighing matrix R=40 – regular control effort. 
+Next we calculate the gain matrix with MATLAB command K= lqr(A,B,Q,R). Using K we 
+can calculate Force matrix, 
+F = K* error 
+
+Force Mapping: 
+The physical setup is overactuated as  it uses two opposing thrusters and only has a single 
+DOF. We need to map the torque about the z-axis to these two  thruster forces. The mapping 
+matrix B= [0.085, -0.085] helps us to find the torque about the z-axis that provides the thrust 
+forces. So, to find out the mapping matrix to map the torque about the z-axis to the thrusters 
+we need the Moore-Penrose pseudo-inverse of the Bm matrix. 
+F =  Bm.U  
+Where F = [Tz], Bm= [0.085,  -0.085], U=[u1, u2]. 
+U =  G.F 
+Where G = pseudoinverse of B 
+U = Z* F 
+
+Here Z =  G*K. where Z matrix will be of the form [A  B; -A  -B]; 
+We calculate Z with the following Matlab Script. 
+A= [0 1; 
+   0 0] ;                  
+B= [  0; 
+   6192.48];           
+Q= [2 0; 
+    0 20];                
+R=  40;                    
+% state matrix 
+% control Matrix 
+%orientation Weighing Matrix 
+% thrust weighing matrix 
+K= lqr(A,B,Q,R)    % gain matrix calculation 
+B=[0.085 -0.085];  % force mapping matrix 
+G= pinv(B)            
+% inverse force mapping  matrix 
+Z = G*K 
+
+8.3.2 Sender and controller ESP32- Data streamer & comptroller 
+The sender ESP32 streams the real-time position of the encoder over the serial port and also 
+acts as the bridge between the MATLAB and the receiver ESP32. 
+● Quadrature Interrupt Handling: Interrupt Service Routine(ISR) is placed in the 
+internal instruction via IRAM_ATTR, wired directly to encoderPinA, so no position 
+step is dropped at high angular speed. 
+● Force Computation and streamer: The loop continuously runs every 5ms calculating 
+the force control PWM signal and sends the signal to the peer ESp8266. 
+
+The code for the Sender nodeMCU ESP8266 can be found in other folder.
+
+
+8.3.3 Receiver ESP32– Wireless Actuator  
+The actuation node is purely reactive, acting only when receiving a signal packet. 
+● ESP_NOW Link Management: A memory-aligned  struct_message is sent directly 
+from the sender ESP32 to the receiver ESP32 with no text parsing. 
+● Hardware PWM Modulation:  Motor output uses the ESP32’s hardware LEDC 
+peripheral at 5 kHz, 8-bit resolution – 256 duty cycle steps(0-255), giving fine 
+control. 
+
+The code for the Receiver nodeMCU ESP8266 can be found in other folder.
+ 
+8.4  Data pipeline: 
+Each loop iteration pushes data through following conversion steps, from raw encoder pulses 
+to physical motor voltage: 
+Step     Stage                               What Happens 
+1        Gain Matrix                         Computation of gain matrix(K)  
+                                             in Matlab by lqr(A,B,Q,R) 
+
+2.       Force Allocation                    Pseudo-inverse matrix maps F to 
+                                             individual motor force Z= G*K 
+                                             Multiplying force allocation matrix to 
+                                             gain matrix 
+
+3.        Encoder Pulses                     Rotary encoder generates quadrature pulses 
+
+4.        Raw Integer Count                  Hardware ISR on Sender ESP32 
+                                             increments/decrements a counter 
+
+5.        Serial Stream                      Sender NodeMCU ESP8266 streams 
+                                             count in serial monitor 
+
+6.        Degrees + Velocity                 Sender NodeMCU ESP826 converts 
+                                             counts to degrees and differentiates 
+                                             for velocity 
+
+7.       Control Force                       Compute U = Z *  Error and covert 
+                                             in respective PWM signal 
+
+8.       Binary Struct                        Sender ESP8266 cast signals to int, 
+                                              packs in a struct
+
+9.       Wireless Packet                      Struct is transmitted via ESP-NOW 
+
+10.      Duty Cycle Write                     Receiver ESP32's OnDataRecv 
+                                              callback copies data and calls 
+                                              ledcWrite() 
+
+
+
+The controller described in section 8.3.1 to 8.3.4 is applied to a single degree of freedom 
+orientation control rig. When the system receives a target angle, it drives two motor-mounted 
+thrusters until the error is zero and then holds the position. The incremental encoder closes 
+the loop by feeding real-time angular position back to the Sender ESP32(section 8.3.2) and 
+LQR control Law(section 8.3.1) computes the corrective torque, which is then allocated 
+between two thrusters with help of pseudoinverse mapping and driven out through the 
+Receiver ESP32(section 8.3.3). 
+
+8.5 Hardware Bill of Materials:                                                                       
+The following components are used to make the physical setup: 
+1.Incremental Encoder: 
+Encoder is used to measure angular position of 
+the rig and streams it to the Sender ESP32 for 
+the feedback loop. The encoder gives position 
+feedback as integers, we convert the counts into 
+angle and angular velocity for our computation. 
+ 
+Specification:Pro-Range 600 PPR 2-Phase Incremental Rotary Encoder  
+ 
+ 
+2.Motor Driver: 
+The motor driver works as an actuation interface 
+ for our motor. It converts PWM control signals 
+ from the Receiver ESP32 into drive voltage/current 
+ for the DC thruster motors. 
+ 
+Specifications: 
+ L298N Dual H Bridge DC/Stepper Motor Driver Controller Module 
+ 
+ 
+3.DC Motors: 
+DC motors with propellers act as actuators  
+applying thrust in our system. Two opposing  
+DC motors generate torque  which rotates  
+and holds the rig at the target angle. 
+ 
+ 
+Specification:  
+55 mm Blade Propeller Prop with 8520 CW & CCW Coreless Brushed Motor  
+ 
+
+4.NodeMCU ESP8266: 
+In our system we are using two NodeMCU ESP8266 
+ one acting as a main Base controller which collects 
+ Data from the incremental encoder processes it and  
+computes pwm signal to achieve the target then sends 
+ the signal wirelessly over ESP-NOW to the receiver 
+ NodeMCU ESP8266 which collects the pwm signals  
+and sends them to the motor driver. 
+Specification:- 
+NodeMcu ESP8266 V3 Lua CH340 Wifi Dev. Board 
+ 
+5.PLA: 
+It is used to 3D print the base, rotating beam, and mounting arrangement to mount battery, 
+NodeMCU, buck converter and motor Holders. 
+
+6.7.4V 2s LiPo Battery: 
+This is the powerhouse which powers our DC 
+motors via L289N motor driver and Receiver 
+NodeMCU via buck converter. 
+Specification:  
+Wattnine 7.4V 1200mAh Rechargeable Lithium Battery Pack  
+
+7.LM2596 Voltage regulator: 
+This buck converter is used to drop the voltage  
+before feeding it to the Receiver NodeMCU. The 
+NodeMCU works on about 5V power but our 
+battery is 7.4V  so we need a NodeMCU to drop 
+the voltage.  
+Specification: 
+LM2596S DC-DC Buck Converter Power Supply 
+
+(°C): 
+3 
+1.25 ~ 30 -40 to 90
